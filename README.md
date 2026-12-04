@@ -26,57 +26,67 @@ the database over time through the `add_*` / `update_*` tools.
 ## Protocol
 
 Stateless MCP over the Streamable HTTP transport: `POST /mcp/<MCP_SECRET>` with
-JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`; notifications get
-`202 Accepted`). Responses are plain `application/json`; there are no SSE streams
-and no sessions. `GET /healthz` is the health check. Anything else — including a
-wrong secret — is a `404`.
+`Content-Type: application/json` and JSON-RPC 2.0 (`initialize`, `ping`,
+`tools/list`, `tools/call`; notifications get `202 Accepted` with no body).
+Supports protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and
+`2025-11-25`. Responses are plain `application/json`; there are no SSE streams
+and no sessions. `GET`/`HEAD /healthz` is the health check (`405` on other
+methods). Wrong secrets or unknown paths return `404`; wrong methods on the
+valid MCP path return `405`; missing/non-JSON `Content-Type` returns `415`;
+unframed `POST` requests return `411`.
 
-Authentication is the secret URL path: no OAuth. Origin checks are deliberately
-omitted; the secret path is the access control, and TLS is expected to be
-terminated by the reverse proxy or hosting platform in front of the server.
+Authentication is the secret URL path: no OAuth. Secret verification uses a
+per-process random HMAC-SHA256 key with constant-time digest comparison (hiding
+both value and length). Origin checks are deliberately omitted; the secret path
+is the access control, responses carry `Cache-Control: no-store`,
+`X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`, and TLS
+is expected to be terminated by the reverse proxy in front of the server.
 
 ## Configuration
 
 | Env var | Default | |
 |---|---|---|
-| `MCP_SECRET` | — | **Required**, ≥ 16 chars. Path segment of the MCP endpoint. |
+| `MCP_SECRET` | — | **Required**, ≥ 16 URL-safe printable ASCII chars (no `/`, `?`, `#`, `\`, or whitespace). Path segment of the MCP endpoint. |
 | `PORT` | `8080` | Listen port. |
 | `BIND_ADDR` | `0.0.0.0` | Listen address. |
 | `DB_PATH` | `./data/jlpt.duckdb` | DuckDB database file (parent dir is created). |
 
 Generate a secret with e.g. `openssl rand -hex 24`.
 
-## Build and run locally
+## Develop and test in Docker (recommended)
 
-Requires Zig `0.17.0-dev.1933+e19a73c2d` (pinned; see notes below). The pinned
-`libduckdb` v1.5.5 release zip is fetched automatically by the Zig package
-manager. To keep the toolchain out of your home directory, extract it into the
-(gitignored) `toolchain/` folder:
+Targets Zig `0.18.0-dev.1385+f20d3fbca` and DuckDB `v2.0.1` (`duckdb-shared-libs-linux-amd64.tar.gz`,
+fetched automatically via `build.zig.zon`). Use the isolated Docker dev
+environment (`docker-compose.dev.yml`) so nothing is installed in `~/` and an
+existing production container (`jlpt-mcp` on port `8109` / volume `jlpt-data`)
+is never affected:
 
 ```sh
-ZIGV=0.17.0-dev.1933+e19a73c2d
-mkdir -p toolchain
-curl -fsSL "https://ziglang.org/builds/zig-x86_64-linux-$ZIGV.tar.xz" | tar -xJ -C toolchain
-export PATH="$PWD/toolchain/zig-x86_64-linux-$ZIGV:$PATH"    # this shell only
-export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-global-cache"         # optional: keep the cache local too
+docker compose -f docker-compose.dev.yml build
+docker compose -f docker-compose.dev.yml run --rm dev zig fmt --check build.zig src
+docker compose -f docker-compose.dev.yml run --rm dev zig build
+docker compose -f docker-compose.dev.yml run --rm dev zig build test
+```
 
-zig build                       # or -Doptimize=ReleaseSafe
-zig build test
-MCP_SECRET=$(openssl rand -hex 24) ./zig-out/bin/jlpt-mcp-server
+Run an isolated dev server on `127.0.0.1:18080` with an ephemeral tmpfs DB:
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm --service-ports dev zig build run
+```
+
+Smoke test against the dev container:
+
+```sh
+curl http://127.0.0.1:18080/healthz
+curl -X POST http://127.0.0.1:18080/mcp/dev-secret-not-for-production-012345 \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 If you have DuckDB installed system-wide, `-Dduckdb-lib-dir=/path/to/lib` overrides
 the bundled dependency.
 
-Smoke test:
-
-```sh
-curl localhost:8080/healthz
-curl -X POST localhost:8080/mcp/$MCP_SECRET -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
-
-## Docker
+## Docker (production)
 
 CI publishes the image to GHCR on every push to master (`latest` + `sha-*` tags)
 and on `v*` git tags (semver tags):
@@ -88,21 +98,45 @@ docker pull ghcr.io/nyanshell/jlpt-grammar-vocab-mcp:latest
 If the GHCR package is private, `docker login ghcr.io` with a token that has
 `read:packages` first — or flip the package to public in its GitHub settings.
 
-Or build locally:
+Or build locally and run with hardened container flags (bind to your WireGuard
+IP rather than `0.0.0.0` so the plaintext port is not exposed to the LAN):
 
 ```sh
 docker build -t jlpt-mcp-server .
-docker run -d -p 8080:8080 \
+docker run -d --name jlpt-mcp --restart unless-stopped \
+  -p 10.6.0.7:8109:8080 \
+  --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --log-opt max-size=10m --log-opt max-file=3 \
   -e MCP_SECRET=your-long-random-secret \
   -v jlpt-data:/data \
   jlpt-mcp-server
 ```
 
-The image is multi-stage (Zig toolchain + build → slim Debian runtime with
-`libduckdb.so`), runs as a non-root user, and stores the database in the `/data`
-volume. Dev-build tarballs are eventually pruned from `ziglang.org/builds`; if
-the download 404s, pass `--build-arg ZIG_URL=...` pointing at a community
-mirror such as `https://pkg.hexops.org/zig/`.
+The image is multi-stage (verified Zig toolchain + build → slim Debian runtime
+with `libduckdb.so`), runs as a non-root user (`uid 10001`), and stores the
+database in the `/data` volume. Dev-build tarballs are eventually pruned from
+`ziglang.org/builds`; if the download 404s, pass `--build-arg ZIG_URL=...` and
+matching `--build-arg ZIG_SHA256=...` pointing at a community mirror such as
+`https://pkg.hexops.org/zig/`.
+
+## Upgrading DuckDB 1.5 → 2.0 (Backup & Migration)
+
+DuckDB 2.0 introduces storage format v69 (it can read/write v1.5 files, but
+once a file is created or migrated to v69, DuckDB 1.5 cannot open it). Always
+back up before migrating:
+
+```sh
+# 1. Stop the running container so DuckDB flushes its WAL cleanly
+docker stop jlpt-mcp
+
+# 2. Back up and migrate jlpt-data/jlpt.duckdb to DuckDB v2.0.1 storage
+#    (creates a verified timestamped archive in ./backups/ first, exports/re-imports
+#    on an isolated copy, verifies all 6 table row counts + sequences, then swaps)
+./deploy/backup-and-migrate-duckdb.sh migrate
+
+# 3. Start the new container image (or roll back if needed):
+#    ./deploy/backup-and-migrate-duckdb.sh restore ./backups/jlpt-data-<timestamp>.tar.gz
+```
 
 ## Connecting Claude
 
@@ -138,17 +172,24 @@ Single user by design: no users table, no sessions.
   all. Pure logic (SM-2, routing, JSON-RPC envelopes) is unit-tested directly;
   the DB layer, tool handlers, and MCP dispatch are integration-tested against
   an in-memory DuckDB (`:memory:`).
-- **Zig version pinning.** The code targets the post-“Writergate” `std.Io` API:
-  `main(init: std.process.Init)`, `std.Io.net`, `std.json.Stringify`, buffer-fed
-  readers/writers. CI (`mlugg/setup-zig`) and the Dockerfile pin the exact same
-  dev build; upgrading Zig may require mechanical API updates (the 0.17 cycle
-  removed `@cImport` — `duckdb.h` is now translated by an `addTranslateC` build
-  step and imported as the `duckdb_c` module — and renamed `Allocator.dupeZ` to
-  `dupeSentinel`).
-- **DuckDB API level.** `src/db.zig` uses the materialized value API
-  (`duckdb_value_varchar` etc.), deprecated upstream but shipped in v1.5.x.
-  Result sets here are tiny; a future move to `duckdb_fetch_chunk` is contained
-  in that one file.
+- **Concurrency & timeouts.** Each accepted connection runs on a bounded
+  thread pool cap (`max_connections = 64`; excess connections get `503`), with
+  `poll()`-enforced idle (15s), per-request read deadline (30s, defeating
+  slowloris), and write (30s) timeouts. Non-DB MCP RPCs (`initialize`, `ping`,
+  `tools/list`, notifications) run lock-free. Read tools acquire `std.Io.RwLock`
+  shared with an independent per-request `duckdb_connection`, enabling true
+  parallel reads; write tools acquire the lock exclusively to avoid MVCC
+  conflicts.
+- **Zig version pinning.** Targets Zig `0.18.0-dev.1385+f20d3fbca` (post-
+  “Writergate” `std.Io` API: `main(init: std.process.Init)`, `std.Io.net`,
+  `std.Io.RwLock`, `std.json.Stringify`, `addTranslateC` for `duckdb.h`). CI
+  and the Dockerfile pin the exact same build with SHA-256 verification.
+- **DuckDB 2.0 hardening.** `src/db.zig` opens DuckDB `v2.0.1` with
+  `enable_external_access=false`, `allow_unsigned_extensions=false`, and
+  `lock_configuration=true`, binds strings with `duckdb_bind_varchar_length`,
+  and uses `contains(lower(...), lower(?))` in search handlers to avoid SQL
+  `LIKE` wildcard abuse. It uses `duckdb_value_varchar` for materialized small
+  result sets (`<= 100` rows), isolated to that one file.
 - **Memory.** One arena per HTTP request; DuckDB C strings are duped into the
   arena and freed immediately. SM-2 math is pure Zig (`src/srs.zig`); all
   date/time arithmetic happens in SQL (`CURRENT_DATE + interval`), so the Zig

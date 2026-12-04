@@ -2,6 +2,7 @@
 //! Responses are single application/json bodies; no SSE streams, no sessions.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const jsonrpc = @import("jsonrpc.zig");
 const tools = @import("tools.zig");
 const db_mod = @import("db.zig");
@@ -9,14 +10,31 @@ const db_mod = @import("db.zig");
 pub const server_name = "jlpt-n1-mcp";
 pub const server_version = "0.1.0";
 pub const default_protocol_version = "2025-06-18";
-const supported_protocol_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18" };
+const supported_protocol_versions = [_][]const u8{
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+};
 
 pub const HttpResult = struct {
     status: std.http.Status = .ok,
     body: []const u8 = "",
 };
 
-pub fn handle(arena: std.mem.Allocator, db: *db_mod.Db, body: []const u8) error{OutOfMemory}!HttpResult {
+/// Dispatch one JSON-RPC request body.
+///
+/// Protocol methods (`initialize`, `ping`, `tools/list`, notifications, parse
+/// errors) run completely lock-free. Read tools acquire `db_lock` shared with
+/// their own `db_mod.Conn` so concurrent readers never block each other; write
+/// tools acquire `db_lock` exclusively to prevent DuckDB MVCC update conflicts.
+pub fn handle(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    db: *db_mod.Db,
+    db_lock: *std.Io.RwLock,
+    body: []const u8,
+) error{OutOfMemory}!HttpResult {
     const req = switch (try jsonrpc.parse(arena, body)) {
         .invalid => |inv| return .{ .body = try jsonrpc.failure(arena, .null, inv.code, inv.message) },
         .request => |r| r,
@@ -30,7 +48,7 @@ pub fn handle(arena: std.mem.Allocator, db: *db_mod.Db, body: []const u8) error{
     if (std.mem.eql(u8, req.method, "tools/list"))
         return .{ .body = try jsonrpc.success(arena, req.id, tools.list_json) };
     if (std.mem.eql(u8, req.method, "tools/call"))
-        return .{ .body = try toolsCall(arena, db, req) };
+        return .{ .body = try toolsCall(arena, io, db, db_lock, req) };
     return .{ .body = try jsonrpc.failure(arena, req.id, jsonrpc.code_method_not_found, "Method not found") };
 }
 
@@ -77,7 +95,13 @@ fn writeInitializeResult(s: *std.json.Stringify, version: []const u8) !void {
     try s.endObject();
 }
 
-fn toolsCall(arena: std.mem.Allocator, db: *db_mod.Db, req: jsonrpc.Request) error{OutOfMemory}![]u8 {
+fn toolsCall(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    db: *db_mod.Db,
+    db_lock: *std.Io.RwLock,
+    req: jsonrpc.Request,
+) error{OutOfMemory}![]u8 {
     const invalid = jsonrpc.code_invalid_params;
     const params = req.params orelse
         return jsonrpc.failure(arena, req.id, invalid, "Missing params");
@@ -91,13 +115,7 @@ fn toolsCall(arena: std.mem.Allocator, db: *db_mod.Db, req: jsonrpc.Request) err
     const tool = tools.find(name) orelse
         return jsonrpc.failure(arena, req.id, invalid, "Unknown tool");
 
-    var ctx: tools.Ctx = .{ .arena = arena, .db = db };
-    const outcome = tool.handler(&ctx, params.object.get("arguments")) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.DuckDb => tools.Outcome{
-            .err = try std.fmt.allocPrint(arena, "database error: {s}", .{db.lastError()}),
-        },
-    };
+    const outcome = try runToolLocked(arena, io, db, db_lock, tool, params.object.get("arguments"));
 
     const payload, const is_error = switch (outcome) {
         .ok => |p| .{ p, false },
@@ -108,6 +126,42 @@ fn toolsCall(arena: std.mem.Allocator, db: *db_mod.Db, req: jsonrpc.Request) err
     var s: std.json.Stringify = .{ .writer = &aw.writer, .options = .{} };
     writeToolResult(&s, payload, is_error) catch return error.OutOfMemory;
     return jsonrpc.success(arena, req.id, aw.written());
+}
+
+fn runToolLocked(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    db: *db_mod.Db,
+    db_lock: *std.Io.RwLock,
+    tool: *const tools.Tool,
+    args: ?std.json.Value,
+) error{OutOfMemory}!tools.Outcome {
+    switch (tool.access) {
+        .read => db_lock.lockSharedUncancelable(io),
+        .write => db_lock.lockUncancelable(io),
+    }
+    defer switch (tool.access) {
+        .read => db_lock.unlockShared(io),
+        .write => db_lock.unlock(io),
+    };
+
+    var conn = db.connect() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DuckDb => {
+            if (!builtin.is_test) std.debug.print("duckdb connect error in {s}\n", .{tool.name});
+            return .{ .err = "database error: connection failed" };
+        },
+    };
+    defer conn.close();
+
+    var ctx: tools.Ctx = .{ .arena = arena, .db = &conn };
+    return tool.handler(&ctx, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DuckDb => {
+            if (!builtin.is_test) std.debug.print("duckdb error in {s}: {s}\n", .{ tool.name, conn.lastError() });
+            return .{ .err = "database error: query failed" };
+        },
+    };
 }
 
 fn writeToolResult(s: *std.json.Stringify, text: []const u8, is_error: bool) !void {
@@ -132,6 +186,7 @@ const testing = std.testing;
 
 const TestEnv = struct {
     db: db_mod.Db,
+    db_lock: std.Io.RwLock = .init,
     arena_state: std.heap.ArenaAllocator,
 
     fn init(env: *TestEnv) !void {
@@ -141,6 +196,7 @@ const TestEnv = struct {
         try env.db.exec(
             \\INSERT INTO grammar_points (id, pattern, meaning) VALUES (1, '〜ならでは', 'unique to; only possible with');
         );
+        env.db_lock = .init;
         env.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     }
 
@@ -155,7 +211,7 @@ const TestEnv = struct {
 
     /// Run one body through handle(), expect HTTP 200, parse the JSON-RPC envelope.
     fn call(env: *TestEnv, body: []const u8) !std.json.Value {
-        const res = try handle(env.arena(), &env.db, body);
+        const res = try handle(env.arena(), testing.io, &env.db, &env.db_lock, body);
         try testing.expectEqual(std.http.Status.ok, res.status);
         return std.json.parseFromSliceLeaky(std.json.Value, env.arena(), res.body, .{});
     }
@@ -195,6 +251,11 @@ test "initialize negotiates the protocol version" {
     try testing.expectEqualStrings("2024-11-05", old.object.get("protocolVersion").?.string);
     try testing.expectEqualStrings(server_name, old.object.get("serverInfo").?.object.get("name").?.string);
 
+    const newer = try env.callExpectResult(
+        \\{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+    );
+    try testing.expectEqualStrings("2025-11-25", newer.object.get("protocolVersion").?.string);
+
     // Unknown client versions fall back to the server default.
     const future = try env.callExpectResult(
         \\{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}
@@ -214,7 +275,7 @@ test "notifications get HTTP 202 with an empty body" {
     try env.init();
     defer env.deinit();
 
-    const res = try handle(env.arena(), &env.db,
+    const res = try handle(env.arena(), testing.io, &env.db, &env.db_lock,
         \\{"jsonrpc":"2.0","method":"notifications/initialized"}
     );
     try testing.expectEqual(std.http.Status.accepted, res.status);
@@ -323,15 +384,16 @@ test "tools/call surfaces domain errors as isError, not JSON-RPC errors" {
     try testing.expect(std.mem.indexOf(u8, text, "not found") != null);
 }
 
-test "tools/call turns database failures into an error outcome" {
+test "tools/call turns database failures into a sanitized error outcome" {
     // A connection with no schema: every tool query fails inside DuckDB.
     var db = try db_mod.Db.open(":memory:");
     defer db.close();
+    var db_lock: std.Io.RwLock = .init;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const res = try handle(arena, &db,
+    const res = try handle(arena, testing.io, &db, &db_lock,
         \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_study_summary","arguments":{}}}
     );
     try testing.expectEqual(std.http.Status.ok, res.status);
@@ -339,5 +401,5 @@ test "tools/call turns database failures into an error outcome" {
     const result = envelope.object.get("result").?;
     try testing.expect(result.object.get("isError").?.bool);
     const text = result.object.get("content").?.array.items[0].object.get("text").?.string;
-    try testing.expect(std.mem.startsWith(u8, text, "database error:"));
+    try testing.expectEqualStrings("database error: query failed", text);
 }

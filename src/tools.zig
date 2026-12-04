@@ -11,8 +11,10 @@ const srs = @import("srs.zig");
 
 pub const Ctx = struct {
     arena: std.mem.Allocator,
-    db: *db_mod.Db,
+    db: *db_mod.Conn,
 };
+
+pub const Access = enum { read, write };
 
 pub const Outcome = union(enum) {
     ok: []const u8,
@@ -28,6 +30,7 @@ pub const Tool = struct {
     description: []const u8,
     /// Raw JSON schema object.
     input_schema: []const u8,
+    access: Access,
     handler: Handler,
 };
 
@@ -38,6 +41,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"query":{"type":"string","description":"Text to search for, in Japanese or English"},"limit":{"type":"integer","default":10}},"required":["query"]}
         ,
+        .access = .read,
         .handler = searchGrammar,
     },
     .{
@@ -46,6 +50,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"id":{"type":"integer","description":"Grammar point id"}},"required":["id"]}
         ,
+        .access = .read,
         .handler = getGrammar,
     },
     .{
@@ -54,6 +59,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"status":{"type":"string","enum":["new","learning","review","mastered"]},"offset":{"type":"integer","default":0},"limit":{"type":"integer","default":20}}}
         ,
+        .access = .read,
         .handler = listGrammar,
     },
     .{
@@ -62,6 +68,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"query":{"type":"string","description":"Text to search for, in Japanese or English"},"limit":{"type":"integer","default":10}},"required":["query"]}
         ,
+        .access = .read,
         .handler = searchVocab,
     },
     .{
@@ -70,6 +77,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"status":{"type":"string","enum":["new","learning","review","mastered"]},"offset":{"type":"integer","default":0},"limit":{"type":"integer","default":20}}}
         ,
+        .access = .read,
         .handler = listVocab,
     },
     .{
@@ -78,6 +86,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"pattern":{"type":"string"},"meaning":{"type":"string"},"reading":{"type":"string"},"formation":{"type":"string"},"nuance":{"type":"string"},"register":{"type":"string"},"level":{"type":"string","default":"N1"}},"required":["pattern","meaning"]}
         ,
+        .access = .write,
         .handler = addGrammar,
     },
     .{
@@ -86,6 +95,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"id":{"type":"integer"},"pattern":{"type":"string"},"meaning":{"type":"string"},"reading":{"type":"string"},"formation":{"type":"string"},"nuance":{"type":"string"},"register":{"type":"string"},"level":{"type":"string"}},"required":["id"]}
         ,
+        .access = .write,
         .handler = updateGrammar,
     },
     .{
@@ -94,6 +104,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"grammar_id":{"type":"integer"},"japanese":{"type":"string"},"english":{"type":"string"},"reading":{"type":"string","description":"Full-kana reading of the sentence"}},"required":["grammar_id","japanese","english"]}
         ,
+        .access = .write,
         .handler = addExample,
     },
     .{
@@ -102,6 +113,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"word":{"type":"string"},"reading":{"type":"string"},"meaning":{"type":"string"},"part_of_speech":{"type":"string"},"level":{"type":"string","default":"N1"}},"required":["word","reading","meaning"]}
         ,
+        .access = .write,
         .handler = addVocab,
     },
     .{
@@ -110,6 +122,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"id":{"type":"integer"},"word":{"type":"string"},"reading":{"type":"string"},"meaning":{"type":"string"},"part_of_speech":{"type":"string"},"level":{"type":"string"}},"required":["id"]}
         ,
+        .access = .write,
         .handler = updateVocab,
     },
     .{
@@ -118,6 +131,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"item_type":{"type":"string","enum":["grammar","vocab"],"description":"Restrict to one item type"},"limit":{"type":"integer","default":20},"include_new":{"type":"boolean","default":true},"new_limit":{"type":"integer","default":5}}}
         ,
+        .access = .read,
         .handler = getDueReviews,
     },
     .{
@@ -126,6 +140,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"item_type":{"type":"string","enum":["grammar","vocab"]},"item_id":{"type":"integer"},"quality":{"type":"integer","minimum":0,"maximum":5}},"required":["item_type","item_id","quality"]}
         ,
+        .access = .write,
         .handler = recordReview,
     },
     .{
@@ -134,6 +149,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{"item_type":{"type":"string","enum":["grammar","vocab"]},"item_id":{"type":"integer","description":"History for one item; requires item_type"},"days":{"type":"integer","default":7,"description":"Lookback window in days; 1 = today only"},"max_quality":{"type":"integer","minimum":0,"maximum":5,"description":"Only reviews with quality at or below this"},"limit":{"type":"integer","default":50}}}
         ,
+        .access = .read,
         .handler = getReviewHistory,
     },
     .{
@@ -142,6 +158,7 @@ pub const registry = [_]Tool{
         .input_schema =
         \\{"type":"object","properties":{}}
         ,
+        .access = .read,
         .handler = getStudySummary,
     },
 };
@@ -183,7 +200,13 @@ fn argStr(args: ?std.json.Value, name: []const u8) ?[]const u8 {
 fn argInt(args: ?std.json.Value, name: []const u8) ?i64 {
     return switch (argValue(args, name) orelse return null) {
         .integer => |v| v,
-        .float => |v| if (v == @trunc(v)) @intFromFloat(v) else null,
+        .float => |v| blk: {
+            // Restrict to finite whole numbers in IEEE-754's exact integer
+            // range [-2^53, 2^53] so @intFromFloat can never panic.
+            if (!std.math.isFinite(v) or v != @trunc(v)) break :blk null;
+            if (v < -9007199254740992.0 or v > 9007199254740992.0) break :blk null;
+            break :blk @intFromFloat(v);
+        },
         else => null,
     };
 }
@@ -264,17 +287,18 @@ const grammar_summary_cols = [_]Col{
 fn searchGrammar(ctx: *Ctx, args: ?std.json.Value) HandlerError!Outcome {
     const query = argStr(args, "query") orelse return .{ .err = "missing required argument: query" };
     const limit = clampLimit(argInt(args, "limit"), 10);
-    const like = try std.fmt.allocPrint(ctx.arena, "%{s}%", .{query});
 
     const rows = try ctx.db.query(ctx.arena,
         \\SELECT g.id, g.pattern, g.reading, g.meaning, coalesce(ls.status, 'new') AS status
         \\FROM grammar_points g
         \\LEFT JOIN learning_status ls ON ls.item_type = 'grammar' AND ls.item_id = g.id
-        \\WHERE g.pattern ILIKE ? OR coalesce(g.reading, '') ILIKE ?
-        \\   OR g.meaning ILIKE ? OR coalesce(g.nuance, '') ILIKE ?
+        \\WHERE contains(lower(g.pattern), lower(?))
+        \\   OR contains(lower(coalesce(g.reading, '')), lower(?))
+        \\   OR contains(lower(g.meaning), lower(?))
+        \\   OR contains(lower(coalesce(g.nuance, '')), lower(?))
         \\ORDER BY g.id
         \\LIMIT ?
-    , &.{ .{ .text = like }, .{ .text = like }, .{ .text = like }, .{ .text = like }, .{ .int = limit } });
+    , &.{ .{ .text = query }, .{ .text = query }, .{ .text = query }, .{ .text = query }, .{ .int = limit } });
 
     var p: Payload = undefined;
     p.init(ctx.arena);
@@ -407,16 +431,17 @@ fn writeListGrammar(s: *Json, total: i64, offset: i64, rows: db_mod.Rows) !void 
 fn searchVocab(ctx: *Ctx, args: ?std.json.Value) HandlerError!Outcome {
     const query = argStr(args, "query") orelse return .{ .err = "missing required argument: query" };
     const limit = clampLimit(argInt(args, "limit"), 10);
-    const like = try std.fmt.allocPrint(ctx.arena, "%{s}%", .{query});
 
     const rows = try ctx.db.query(ctx.arena,
         \\SELECT v.id, v.word, v.reading, v.meaning, v.part_of_speech, coalesce(ls.status, 'new') AS status
         \\FROM vocab v
         \\LEFT JOIN learning_status ls ON ls.item_type = 'vocab' AND ls.item_id = v.id
-        \\WHERE v.word ILIKE ? OR v.reading ILIKE ? OR v.meaning ILIKE ?
+        \\WHERE contains(lower(v.word), lower(?))
+        \\   OR contains(lower(v.reading), lower(?))
+        \\   OR contains(lower(v.meaning), lower(?))
         \\ORDER BY v.id
         \\LIMIT ?
-    , &.{ .{ .text = like }, .{ .text = like }, .{ .text = like }, .{ .int = limit } });
+    , &.{ .{ .text = query }, .{ .text = query }, .{ .text = query }, .{ .int = limit } });
 
     var p: Payload = undefined;
     p.init(ctx.arena);
@@ -705,10 +730,14 @@ fn recordReview(ctx: *Ctx, args: ?std.json.Value) HandlerError!Outcome {
         \\WHERE item_type = ? AND item_id = ?
     , &.{ .{ .text = item_type }, .{ .int = item_id } });
 
-    const state: srs.State = if (prev.row_count == 0) .fresh else .{
-        .ease_factor = prev.getFloat(0, "ease_factor") orelse 2.5,
-        .interval_days = @intCast(prev.getInt(0, "interval_days") orelse 0),
-        .repetitions = @intCast(prev.getInt(0, "repetitions") orelse 0),
+    const state: srs.State = if (prev.row_count == 0) .fresh else blk: {
+        const raw_interval = prev.getInt(0, "interval_days") orelse 0;
+        const raw_reps = prev.getInt(0, "repetitions") orelse 0;
+        break :blk .{
+            .ease_factor = prev.getFloat(0, "ease_factor") orelse 2.5,
+            .interval_days = @intCast(@min(@max(raw_interval, 0), srs.max_interval_days)),
+            .repetitions = @intCast(@min(@max(raw_reps, 0), std.math.maxInt(u32))),
+        };
     };
     const next = srs.apply(state, quality);
     const status = srs.status(next, quality);
@@ -926,7 +955,7 @@ const TestEnv = struct {
             \\(1, '顕著', 'けんちょ', 'remarkable; striking', 'na-adjective');
         );
         env.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        env.ctx = .{ .arena = env.arena_state.allocator(), .db = &env.db };
+        env.ctx = .{ .arena = env.arena_state.allocator(), .db = &env.db.conn };
     }
 
     fn deinit(env: *TestEnv) void {
@@ -1053,7 +1082,7 @@ test "argument helpers coerce and clamp" {
     const args = try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena_state.allocator(),
-        \\{"s":"x","i":3,"f_whole":4.0,"f_frac":4.5,"b":true}
+        \\{"s":"x","i":3,"f_whole":4.0,"f_frac":4.5,"f_huge":1e30,"f_neg_huge":-1e30,"b":true}
     ,
         .{},
     );
@@ -1066,6 +1095,9 @@ test "argument helpers coerce and clamp" {
     // Clients often send integers as JSON floats; whole floats coerce.
     try std.testing.expectEqual(@as(i64, 4), argInt(args, "f_whole").?);
     try std.testing.expect(argInt(args, "f_frac") == null);
+    // Out-of-range floats must return null rather than panicking @intFromFloat.
+    try std.testing.expect(argInt(args, "f_huge") == null);
+    try std.testing.expect(argInt(args, "f_neg_huge") == null);
     try std.testing.expectEqual(true, argBool(args, "b").?);
 
     try std.testing.expectEqual(@as(i64, 10), clampLimit(null, 10));
@@ -1135,6 +1167,12 @@ test "search_vocab matches word, reading, and meaning" {
 
     const nothing = try env.call("search_vocab", "{\"query\":\"zzz-no-match\"}");
     try std.testing.expectEqual(@as(usize, 0), nothing.object.get("results").?.array.items.len);
+
+    // SQL LIKE wildcards must match literally, not match every row.
+    const pct = try env.call("search_vocab", "{\"query\":\"%\"}");
+    try std.testing.expectEqual(@as(usize, 0), pct.object.get("results").?.array.items.len);
+    const underscore = try env.call("search_grammar", "{\"query\":\"_\"}");
+    try std.testing.expectEqual(@as(usize, 0), underscore.object.get("results").?.array.items.len);
 }
 
 test "add_example verifies the grammar point and appears in get_grammar" {

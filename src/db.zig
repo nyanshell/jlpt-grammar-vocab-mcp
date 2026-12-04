@@ -1,8 +1,13 @@
-//! Thin wrapper over the DuckDB C API.
+//! Thin wrapper over the DuckDB C API (v2.0.x).
 //!
-//! Uses the materialized value API (duckdb_value_varchar & co). It is marked
-//! deprecated upstream but ships in v1.5.x; result sets here are tiny and the
-//! wrapper isolates a future move to duckdb_fetch_chunk in this one file.
+//! `Db` owns the `duckdb_database` handle (hardened with external access
+//! disabled and configuration locked) plus a primary `Conn` for startup
+//! migrations and single-threaded tests. Call `db.connect()` to open
+//! independent `duckdb_connection`s for concurrent reader threads.
+//!
+//! Uses the materialized value API (`duckdb_value_varchar` & co) which
+//! ships in DuckDB 2.0's C API; result sets here are tiny (<= 100 rows)
+//! and all DuckDB C calls remain isolated in this file.
 
 const std = @import("std");
 const c = @import("duckdb_c");
@@ -52,49 +57,39 @@ pub const Rows = struct {
     }
 };
 
-pub const Db = struct {
-    db: c.duckdb_database,
+pub fn libraryVersion() []const u8 {
+    const v = c.duckdb_library_version();
+    return if (v != null) std.mem.span(v) else "unknown";
+}
+
+/// An independent DuckDB connection with its own error buffer.
+/// Not safe to share concurrently across threads without synchronization;
+/// open one per concurrent worker via `Db.connect()`.
+pub const Conn = struct {
     conn: c.duckdb_connection,
-    err_buf: [1024]u8,
-    err_len: usize,
+    err_buf: [1024]u8 = undefined,
+    err_len: usize = 0,
 
-    pub fn open(path: [:0]const u8) DbError!Db {
-        var db: c.duckdb_database = null;
-        var err_msg: [*c]u8 = null;
-        if (c.duckdb_open_ext(path.ptr, &db, null, &err_msg) != c.DuckDBSuccess) {
-            if (err_msg != null) {
-                std.debug.print("duckdb open failed: {s}\n", .{err_msg});
-                c.duckdb_free(err_msg);
-            }
-            return error.DuckDb;
-        }
-        errdefer c.duckdb_close(&db);
-        var conn: c.duckdb_connection = null;
-        if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return error.DuckDb;
-        return .{ .db = db, .conn = conn, .err_buf = undefined, .err_len = 0 };
-    }
-
-    pub fn close(self: *Db) void {
+    pub fn close(self: *Conn) void {
         c.duckdb_disconnect(&self.conn);
-        c.duckdb_close(&self.db);
     }
 
-    pub fn lastError(self: *const Db) []const u8 {
+    pub fn lastError(self: *const Conn) []const u8 {
         return self.err_buf[0..self.err_len];
     }
 
-    fn setError(self: *Db, msg: []const u8) void {
+    fn setError(self: *Conn, msg: []const u8) void {
         const n = @min(msg.len, self.err_buf.len);
         @memcpy(self.err_buf[0..n], msg[0..n]);
         self.err_len = n;
     }
 
-    fn setErrorC(self: *Db, msg: [*c]const u8) void {
+    fn setErrorC(self: *Conn, msg: [*c]const u8) void {
         self.setError(if (msg != null) std.mem.span(msg) else "unknown duckdb error");
     }
 
     /// Execute one or more statements, discarding any result rows.
-    pub fn exec(self: *Db, sql: [:0]const u8) DbError!void {
+    pub fn exec(self: *Conn, sql: [:0]const u8) DbError!void {
         var result: c.duckdb_result = undefined;
         if (c.duckdb_query(self.conn, sql.ptr, &result) != c.DuckDBSuccess) {
             self.setErrorC(c.duckdb_result_error(&result));
@@ -106,7 +101,7 @@ pub const Db = struct {
 
     /// Execute a single (optionally parameterized) statement and materialize
     /// the result into `arena`.
-    pub fn query(self: *Db, arena: std.mem.Allocator, sql: []const u8, params: []const Param) DbError!Rows {
+    pub fn query(self: *Conn, arena: std.mem.Allocator, sql: []const u8, params: []const Param) DbError!Rows {
         const sql_z = try arena.dupeSentinel(u8, sql, 0);
         var result: c.duckdb_result = undefined;
 
@@ -128,10 +123,7 @@ pub const Db = struct {
             for (params, 0..) |p, i| {
                 const idx: c.idx_t = @intCast(i + 1);
                 const state = switch (p) {
-                    .text => |t| blk: {
-                        const t_z = try arena.dupeSentinel(u8, t, 0);
-                        break :blk c.duckdb_bind_varchar(stmt, idx, t_z.ptr);
-                    },
+                    .text => |t| c.duckdb_bind_varchar_length(stmt, idx, t.ptr, @intCast(t.len)),
                     .int => |v| c.duckdb_bind_int64(stmt, idx, v),
                     .float => |v| c.duckdb_bind_double(stmt, idx, v),
                     .nul => c.duckdb_bind_null(stmt, idx),
@@ -181,6 +173,70 @@ pub const Db = struct {
         }
 
         return .{ .columns = columns, .cells = cells, .row_count = row_count, .col_count = col_count };
+    }
+};
+
+pub const Db = struct {
+    db: c.duckdb_database,
+    conn: Conn,
+
+    pub fn open(path: [:0]const u8) DbError!Db {
+        var cfg: c.duckdb_config = null;
+        if (c.duckdb_create_config(&cfg) != c.DuckDBSuccess) return error.DuckDb;
+        defer c.duckdb_destroy_config(&cfg);
+
+        // Defense-in-depth: prevent SQL queries from reading arbitrary host
+        // files, loading unsigned extensions, or relaxing settings at runtime.
+        const hardened_opts = [_]struct { [*:0]const u8, [*:0]const u8 }{
+            .{ "allow_unsigned_extensions", "false" },
+            .{ "enable_external_access", "false" },
+            .{ "lock_configuration", "true" },
+        };
+        for (hardened_opts) |opt| {
+            if (c.duckdb_set_config(cfg, opt[0], opt[1]) != c.DuckDBSuccess) {
+                std.debug.print("duckdb config failed for {s}\n", .{opt[0]});
+                return error.DuckDb;
+            }
+        }
+
+        var db: c.duckdb_database = null;
+        var err_msg: [*c]u8 = null;
+        if (c.duckdb_open_ext(path.ptr, &db, cfg, &err_msg) != c.DuckDBSuccess) {
+            if (err_msg != null) {
+                std.debug.print("duckdb open failed: {s}\n", .{err_msg});
+                c.duckdb_free(err_msg);
+            }
+            return error.DuckDb;
+        }
+        errdefer c.duckdb_close(&db);
+
+        var conn: c.duckdb_connection = null;
+        if (c.duckdb_connect(db, &conn) != c.DuckDBSuccess) return error.DuckDb;
+        return .{ .db = db, .conn = .{ .conn = conn } };
+    }
+
+    pub fn close(self: *Db) void {
+        self.conn.close();
+        c.duckdb_close(&self.db);
+    }
+
+    /// Open a new independent connection to this database.
+    pub fn connect(self: *const Db) DbError!Conn {
+        var conn: c.duckdb_connection = null;
+        if (c.duckdb_connect(self.db, &conn) != c.DuckDBSuccess) return error.DuckDb;
+        return .{ .conn = conn };
+    }
+
+    pub fn lastError(self: *const Db) []const u8 {
+        return self.conn.lastError();
+    }
+
+    pub fn exec(self: *Db, sql: [:0]const u8) DbError!void {
+        return self.conn.exec(sql);
+    }
+
+    pub fn query(self: *Db, arena: std.mem.Allocator, sql: []const u8, params: []const Param) DbError!Rows {
+        return self.conn.query(arena, sql, params);
     }
 };
 
@@ -271,6 +327,64 @@ test "param binding round-trips int, float, text, and null" {
     try std.testing.expectEqual(@as(f64, 2.5), rows.getFloat(0, "f").?);
     try std.testing.expectEqualStrings("こんにちは", rows.get(0, "t").?);
     try std.testing.expect(rows.get(0, "n") == null);
+}
+
+test "hardened config disables external access and locks configuration" {
+    var db = try Db.open(":memory:");
+    defer db.close();
+
+    // Reading arbitrary host files must be blocked by enable_external_access=false.
+    try std.testing.expectError(error.DuckDb, db.exec("SELECT * FROM read_text('/etc/passwd')"));
+    // Re-enabling it at runtime must be blocked by lock_configuration=true.
+    try std.testing.expectError(error.DuckDb, db.exec("SET enable_external_access = true"));
+}
+
+test "duckdb library is v2.0.x and file-backed open works with hardened config" {
+    try std.testing.expect(std.mem.startsWith(u8, libraryVersion(), "v2.0."));
+
+    const tmp_path: [:0]const u8 = "/tmp/jlpt-db-hardened-test.duckdb";
+    const tmp_wal = "/tmp/jlpt-db-hardened-test.duckdb.wal";
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, tmp_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(std.testing.io, tmp_wal) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, tmp_path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, tmp_wal) catch {};
+
+    var db = try Db.open(tmp_path);
+    defer db.close();
+    try db.exec(schema_sql);
+}
+
+test "concurrent reader connections query safely in parallel" {
+    var db = try Db.open(":memory:");
+    defer db.close();
+    try db.exec(schema_sql);
+    try db.exec("INSERT INTO grammar_points (id, pattern, meaning) VALUES (1, '〜ならでは', 'unique to');");
+
+    const Worker = struct {
+        fn run(d: *const Db, ok: *std.atomic.Value(u32)) void {
+            var conn = d.connect() catch return;
+            defer conn.close();
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            for (0..20) |_| {
+                const rows = conn.query(
+                    arena_state.allocator(),
+                    "SELECT pattern FROM grammar_points WHERE id = ?",
+                    &.{.{ .int = 1 }},
+                ) catch return;
+                if (rows.row_count != 1) return;
+            }
+            _ = ok.fetchAdd(1, .monotonic);
+        }
+    };
+
+    var ok_count: std.atomic.Value(u32) = .init(0);
+    var threads: [6]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &db, &ok_count });
+    }
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(u32, 6), ok_count.load(.monotonic));
 }
 
 test "colIndex misses return null; getInt on non-numeric text returns null" {

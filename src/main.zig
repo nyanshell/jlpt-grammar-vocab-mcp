@@ -9,14 +9,26 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
+fn isValidSecret(secret: []const u8) bool {
+    if (secret.len < 16) return false;
+    for (secret) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f) return false;
+        switch (ch) {
+            '/', '?', '#', '\\' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const env = init.environ_map;
 
     const secret = env.get("MCP_SECRET") orelse
         fatal("MCP_SECRET environment variable is required", .{});
-    if (secret.len < 16)
-        fatal("MCP_SECRET must be at least 16 characters (got {d})", .{secret.len});
+    if (!isValidSecret(secret))
+        fatal("MCP_SECRET must be at least 16 URL-safe printable ASCII characters", .{});
 
     const port_str = env.get("PORT") orelse "8080";
     const port = std.fmt.parseInt(u16, port_str, 10) catch
@@ -37,8 +49,23 @@ pub fn main(init: std.process.Init) !void {
     db_mod.migrate(&db, seed_sql) catch
         fatal("migration failed: {s}", .{db.lastError()});
 
-    std.debug.print("jlpt-mcp-server {s} — db: {s}\n", .{ @import("mcp.zig").server_version, db_path });
+    std.debug.print("jlpt-mcp-server {s} (duckdb {s}) — db: {s}\n", .{
+        @import("mcp.zig").server_version,
+        db_mod.libraryVersion(),
+        db_path,
+    });
     try http.serve(init.io, gpa, &db, .{ .bind = bind, .port = port, .secret = secret });
+}
+
+test "isValidSecret enforces length and URL-safe characters" {
+    try std.testing.expect(isValidSecret("0123456789abcdef"));
+    try std.testing.expect(isValidSecret("abc-DEF_0123456789.~"));
+    try std.testing.expect(!isValidSecret("too-short"));
+    try std.testing.expect(!isValidSecret("0123456789abcdef/path"));
+    try std.testing.expect(!isValidSecret("0123456789abcdef?q=1"));
+    try std.testing.expect(!isValidSecret("0123456789abcdef#frag"));
+    try std.testing.expect(!isValidSecret("0123456789abcdef space"));
+    try std.testing.expect(!isValidSecret("0123456789abcdef\r\n"));
 }
 
 test {

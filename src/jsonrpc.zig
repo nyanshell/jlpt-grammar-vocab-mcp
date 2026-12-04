@@ -38,6 +38,13 @@ pub fn parse(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}!Pars
         else => return .{ .invalid = .{ .code = code_invalid_request, .message = "Invalid Request: method must be a string" } },
     };
     const id = obj.get("id");
+    if (id) |v| switch (v) {
+        .null, .integer, .float, .string => {},
+        else => return .{ .invalid = .{
+            .code = code_invalid_request,
+            .message = "Invalid Request: id must be a string, number, or null",
+        } },
+    };
     return .{ .request = .{
         .id = id orelse .null,
         .is_notification = id == null,
@@ -116,6 +123,10 @@ test "parse rejects garbage, arrays, and missing method" {
     try std.testing.expectEqual(code_invalid_request, (try parse(arena, "{\"id\":1}")).invalid.code);
     try std.testing.expectEqual(code_invalid_request, (try parse(arena, "{\"method\":5}")).invalid.code);
     try std.testing.expectEqual(code_invalid_request, (try parse(arena, "\"ping\"")).invalid.code);
+    // JSON-RPC 2.0 restricts id to string, number, or null.
+    try std.testing.expectEqual(code_invalid_request, (try parse(arena, "{\"jsonrpc\":\"2.0\",\"id\":{\"nested\":1},\"method\":\"ping\"}")).invalid.code);
+    try std.testing.expectEqual(code_invalid_request, (try parse(arena, "{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"ping\"}")).invalid.code);
+    try std.testing.expectEqual(code_invalid_request, (try parse(arena, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}")).invalid.code);
 }
 
 test "string ids survive the round trip" {

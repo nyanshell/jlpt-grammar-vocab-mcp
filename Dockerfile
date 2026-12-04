@@ -1,31 +1,55 @@
 # syntax=docker/dockerfile:1
 
-# --- build stage ----------------------------------------------------------
-FROM debian:bookworm-slim AS build
+# --- toolchain stage ------------------------------------------------------
+FROM debian:bookworm-slim AS toolchain
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl xz-utils ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Dev-build tarballs are eventually pruned from ziglang.org/builds; if this
-# 404s, override with --build-arg ZIG_URL=... pointing at a community mirror
-# (e.g. https://pkg.hexops.org/zig/zig-x86_64-linux-${ZIG_VERSION}.tar.xz).
-ARG ZIG_VERSION=0.17.0-dev.1933+e19a73c2d
+# 404s, override with --build-arg ZIG_URL=... (and matching ZIG_SHA256)
+# pointing at a community mirror (e.g. https://pkg.hexops.org/zig/).
+ARG ZIG_VERSION=0.18.0-dev.1385+f20d3fbca
 ARG ZIG_URL=https://ziglang.org/builds/zig-x86_64-linux-${ZIG_VERSION}.tar.xz
-RUN curl -fL "$ZIG_URL" | tar -xJ -C /opt && mv /opt/zig-* /opt/zig
+ARG ZIG_SHA256=0f309cc4209ec23d27da5755a187d77eee889c3c38eab9f3e30922d71e494c34
+RUN curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz \
+    && if [ -n "$ZIG_SHA256" ]; then echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -; fi \
+    && tar -xJf /tmp/zig.tar.xz -C /opt \
+    && rm /tmp/zig.tar.xz \
+    && mv /opt/zig-* /opt/zig
+
+ENV PATH="/opt/zig:${PATH}"
+
+# --- dev stage (isolated local development, does not touch prod) ----------
+FROM toolchain AS dev
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /cache/zig /data && chmod 1777 /cache/zig /data
+
+ENV ZIG_GLOBAL_CACHE_DIR=/cache/zig \
+    PORT=8080 \
+    DB_PATH=/data/jlpt.duckdb
+WORKDIR /src
+CMD ["zig", "build", "test"]
+
+# --- build stage ----------------------------------------------------------
+FROM toolchain AS build
 
 WORKDIR /src
 COPY build.zig build.zig.zon ./
 COPY src ./src
 # Fetches the pinned libduckdb release zip via build.zig.zon.
-RUN /opt/zig/zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu
+RUN zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu
 
 # The package manager extracts dependencies into ./zig-pkg (or the global
 # cache on older builds); stage libduckdb.so for the runtime image.
 RUN cp "$(find /src/zig-pkg /root/.cache/zig -name libduckdb.so 2>/dev/null | head -1)" /src/libduckdb.so
 
 # --- runtime stage --------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \

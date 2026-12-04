@@ -4,5 +4,6 @@ zig-out/
 zig-pkg/
 toolchain/
 data/
+backups/
 *.duckdb
 *.duckdb.wal

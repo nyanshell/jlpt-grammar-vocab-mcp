@@ -13,21 +13,32 @@ pub const State = struct {
 };
 
 pub const mastered_interval_days = 21;
+/// Upper bound (~100 years) so repeated quality-5 reviews cannot overflow
+/// u32 or DuckDB's 32-bit INTEGER / DATE arithmetic.
+pub const max_interval_days: u32 = 36500;
 
 /// Classic SM-2. quality: 0-2 failed recall, 3 hard, 4 good, 5 easy.
 pub fn apply(s: State, quality: u3) State {
     std.debug.assert(quality <= 5);
     const q: f64 = @floatFromInt(quality);
-    const ef = @max(1.3, s.ease_factor + (0.1 - (5.0 - q) * (0.08 + (5.0 - q) * 0.02)));
+    const base_ef = if (std.math.isFinite(s.ease_factor)) s.ease_factor else 2.5;
+    const ef = @max(1.3, base_ef + (0.1 - (5.0 - q) * (0.08 + (5.0 - q) * 0.02)));
 
     if (quality < 3) {
         return .{ .ease_factor = ef, .interval_days = 1, .repetitions = 0 };
     }
-    const reps = s.repetitions + 1;
+    const reps = s.repetitions +| 1;
     const interval: u32 = switch (reps) {
         1 => 1,
         2 => 6,
-        else => @intFromFloat(@round(@as(f64, @floatFromInt(s.interval_days)) * ef)),
+        else => blk: {
+            const scaled = @round(@as(f64, @floatFromInt(s.interval_days)) * ef);
+            if (!std.math.isFinite(scaled) or scaled >= @as(f64, max_interval_days)) {
+                break :blk max_interval_days;
+            }
+            if (scaled <= 1.0) break :blk 1;
+            break :blk @intFromFloat(scaled);
+        },
     };
     return .{ .ease_factor = ef, .interval_days = interval, .repetitions = reps };
 }
@@ -103,6 +114,21 @@ test "interval growth is monotonic while succeeding" {
         try std.testing.expect(next.ease_factor >= 1.3);
         s = next;
     }
+}
+
+test "repeated quality-5 reviews saturate cleanly without overflow" {
+    var s = State.fresh;
+    for (0..100) |_| s = apply(s, 5);
+    try std.testing.expectEqual(max_interval_days, s.interval_days);
+    try std.testing.expectEqual(@as(u32, 100), s.repetitions);
+
+    const max_reps = apply(.{
+        .ease_factor = std.math.inf(f64),
+        .interval_days = max_interval_days,
+        .repetitions = std.math.maxInt(u32),
+    }, 5);
+    try std.testing.expectEqual(max_interval_days, max_reps.interval_days);
+    try std.testing.expectEqual(std.math.maxInt(u32), max_reps.repetitions);
 }
 
 test "status derivation" {
